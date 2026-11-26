@@ -337,6 +337,17 @@
     flex-wrap: wrap;
     gap: 8px;
   }
+  .gallery-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .btn-sm.active-toggle {
+    border-color: var(--accent);
+    background: rgba(79, 140, 255, 0.22);
+    color: #fff;
+  }
   .history-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
@@ -352,6 +363,31 @@
     background: #0a0c10;
   }
   .hist-item:hover { border-color: var(--accent); }
+  .hist-item.selected {
+    border: 2px solid var(--accent);
+    box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.28);
+  }
+  .hist-check {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1.5px solid rgba(255, 255, 255, 0.75);
+    background: rgba(15, 17, 23, 0.72);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 700;
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+  .select-mode .hist-check { display: flex; }
+  .hist-item.selected .hist-check {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
   .hist-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .hist-del {
     position: absolute;
@@ -632,7 +668,13 @@
     <div class="card">
       <div class="history-title">
         <span id="galleryCount">服务器持久化图库（刷新不丢失，点击可放大与复用参数）</span>
-        <button class="btn-sm" type="button" id="refreshGalleryBtn">刷新图库</button>
+        <div class="gallery-actions">
+          <button class="btn-sm" type="button" id="refreshGalleryBtn">刷新</button>
+          <button class="btn-sm" type="button" id="toggleSelectBtn">批量勾选</button>
+          <button class="btn-sm del" type="button" id="deleteSelectedBtn" style="display:none;">删除已选 (0)</button>
+          <button class="btn-sm" type="button" id="keepRecentBtn" title="仅保留最新 10 张，清理其余旧图">仅留最新10张</button>
+          <button class="btn-sm del" type="button" id="clearGalleryBtn" title="清空服务器全部历史图片">一键清空</button>
+        </div>
       </div>
       <div class="history-grid" id="historyGrid"></div>
     </div>
@@ -668,6 +710,10 @@ let modalItem = null;
 let activeBlobUrl = null;
 let modelCatalog = { models: [], loras: [], presets: [] };
 let initializedPreset = false;
+let selectMode = false;
+let selectedFiles = new Set();
+let galleryTotal = 0;
+let galleryTotalMb = 0;
 
 $("apiKey").value = localStorage.getItem(STORAGE_KEY) || "";
 $("apiKey").addEventListener("input", (e) => {
@@ -1053,6 +1099,76 @@ async function deleteOutput(filename) {
   }
 }
 
+function updateSelectUI() {
+  $("historyGrid").classList.toggle("select-mode", selectMode);
+  $("toggleSelectBtn").classList.toggle("active-toggle", selectMode);
+  $("toggleSelectBtn").textContent = selectMode ? "退出勾选" : "批量勾选";
+  const delBtn = $("deleteSelectedBtn");
+  delBtn.style.display = selectMode ? "inline-flex" : "none";
+  delBtn.textContent = `删除已选 (${selectedFiles.size})`;
+  delBtn.disabled = selectedFiles.size === 0;
+}
+
+async function runGalleryCleanup(payload) {
+  showError("");
+  try {
+    const res = await fetch("/api/gallery/cleanup", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      throw new Error(res.status === 401 ? "API Key 错误，无法清理图库" : `清理失败 (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    selectedFiles.clear();
+    selectMode = false;
+    updateSelectUI();
+    $("statusText").textContent = `已清理 ${data.deleted} 张图，释放 ${data.freed_mb} MB（剩余 ${data.remaining} 张）`;
+    await loadGallery(false);
+  } catch (err) {
+    showError(err.message || "图库清理失败");
+  }
+}
+
+$("toggleSelectBtn").addEventListener("click", () => {
+  selectMode = !selectMode;
+  if (!selectMode) selectedFiles.clear();
+  updateSelectUI();
+  document.querySelectorAll("#historyGrid .hist-item").forEach((el) => {
+    const fn = el.dataset.filename;
+    const isSel = selectMode && selectedFiles.has(fn);
+    el.classList.toggle("selected", isSel);
+    const chk = el.querySelector(".hist-check");
+    if (chk) chk.textContent = isSel ? "✓" : "";
+  });
+});
+
+$("deleteSelectedBtn").addEventListener("click", async () => {
+  if (selectedFiles.size === 0) return;
+  if (!confirm(`确定删除已勾选的 ${selectedFiles.size} 张图片吗？此操作不可恢复。`)) return;
+  await runGalleryCleanup({ mode: "selected", filenames: Array.from(selectedFiles) });
+});
+
+$("keepRecentBtn").addEventListener("click", async () => {
+  if (galleryTotal <= 10) {
+    $("statusText").textContent = `当前图库只有 ${galleryTotal} 张（≤10 张），无需清理`;
+    return;
+  }
+  const willDel = galleryTotal - 10;
+  if (!confirm(`确定仅保留最新的 10 张图，永久清理其余 ${willDel} 张旧图吗？`)) return;
+  await runGalleryCleanup({ mode: "keep_recent", keep: 10 });
+});
+
+$("clearGalleryBtn").addEventListener("click", async () => {
+  if (galleryTotal === 0) {
+    $("statusText").textContent = "图库已经是空的";
+    return;
+  }
+  if (!confirm(`确定一键清空服务器全部 ${galleryTotal} 张图片（共 ${galleryTotalMb} MB）吗？此操作不可恢复。`)) return;
+  await runGalleryCleanup({ mode: "all" });
+});
+
 async function loadGallery(showErr = false) {
   try {
     const res = await fetch("/api/gallery?limit=48", { headers: authHeaders() });
@@ -1062,16 +1178,28 @@ async function loadGallery(showErr = false) {
     }
     if (showErr) showError("");
     const data = await res.json();
-    $("galleryCount").textContent = `服务器持久化图库（共 ${data.total} 张，显示最近 ${data.items.length} 张 · 刷新不丢）`;
+    galleryTotal = data.total || 0;
+    galleryTotalMb = data.total_mb ?? 0;
+    const sizeTxt = data.total_mb != null ? ` · 约 ${data.total_mb} MB` : "";
+    $("galleryCount").textContent = `服务器持久化图库（共 ${galleryTotal} 张${sizeTxt}，显示最近 ${data.items.length} 张）`;
     const grid = $("historyGrid");
     grid.innerHTML = "";
+    const existingSet = new Set(data.items.map((x) => x.filename));
+    selectedFiles.forEach((fn) => { if (!existingSet.has(fn)) selectedFiles.delete(fn); });
+    updateSelectUI();
+
     data.items.forEach((item) => {
       const div = document.createElement("div");
-      div.className = "hist-item";
+      div.className = "hist-item" + (selectMode && selectedFiles.has(item.filename) ? " selected" : "");
+      div.dataset.filename = item.filename;
       div.title = item.prompt || item.filename;
 
       const img = document.createElement("img");
       img.src = `data:image/jpeg;base64,${item.thumb_b64}`;
+
+      const chk = document.createElement("span");
+      chk.className = "hist-check";
+      chk.textContent = selectMode && selectedFiles.has(item.filename) ? "✓" : "";
 
       const del = document.createElement("button");
       del.className = "hist-del";
@@ -1089,8 +1217,23 @@ async function loadGallery(showErr = false) {
         ? `${item.elapsed_sec}s · ${formatModelTag(item)}`
         : item.filename;
 
-      div.append(img, del, label);
-      div.onclick = () => openModal(item);
+      div.append(img, chk, del, label);
+      div.onclick = () => {
+        if (selectMode) {
+          if (selectedFiles.has(item.filename)) {
+            selectedFiles.delete(item.filename);
+            div.classList.remove("selected");
+            chk.textContent = "";
+          } else {
+            selectedFiles.add(item.filename);
+            div.classList.add("selected");
+            chk.textContent = "✓";
+          }
+          updateSelectUI();
+        } else {
+          openModal(item);
+        }
+      };
       grid.append(div);
     });
   } catch (err) {

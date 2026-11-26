@@ -875,6 +875,12 @@ def list_gallery(
     _check_auth(authorization, x_api_key)
     limit = max(1, min(120, limit))
     all_pngs = sorted(OUT_DIR.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+    total_bytes = 0
+    for p in all_pngs:
+        try:
+            total_bytes += p.stat().st_size
+        except OSError:
+            pass
     pngs = all_pngs[:limit]
     items = []
     for p in pngs:
@@ -911,7 +917,71 @@ def list_gallery(
             "precision": meta.get("precision", ""),
             "thumb_b64": thumb_b64,
         })
-    return {"items": items, "total": len(all_pngs)}
+    return {
+        "items": items,
+        "total": len(all_pngs),
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+    }
+
+
+class GalleryCleanupRequest(BaseModel):
+    mode: str = "all"  # all | keep_recent | selected
+    keep: int = Field(default=10, ge=0, le=500)
+    filenames: Optional[List[str]] = None
+
+
+def _unlink_output_and_sidecars(png_path: Path) -> int:
+    freed = 0
+    for f in (png_path, OUT_DIR / f"{png_path.stem}.json", THUMB_DIR / f"{png_path.stem}.jpg"):
+        try:
+            if f.is_file():
+                freed += f.stat().st_size
+                f.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return freed
+
+
+@app.post("/api/gallery/cleanup")
+def cleanup_gallery(
+    req: GalleryCleanupRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+):
+    _check_auth(authorization, x_api_key)
+    mode = (req.mode or "all").strip().lower()
+    if mode not in ("all", "keep_recent", "selected"):
+        raise HTTPException(status_code=400, detail="mode 仅支持 all / keep_recent / selected")
+
+    deleted = 0
+    freed_bytes = 0
+
+    if mode == "selected":
+        for fn in (req.filenames or []):
+            p = _safe_output_path(fn)
+            if p.is_file():
+                freed_bytes += _unlink_output_and_sidecars(p)
+                deleted += 1
+    else:
+        all_pngs = sorted(OUT_DIR.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+        targets = all_pngs if mode == "all" else all_pngs[req.keep:]
+        for p in targets:
+            freed_bytes += _unlink_output_and_sidecars(p)
+            deleted += 1
+        if mode == "all":
+            for orphan in list(OUT_DIR.glob("*.json")) + list(THUMB_DIR.glob("*.jpg")):
+                try:
+                    freed_bytes += orphan.stat().st_size
+                    orphan.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    remaining = len(list(OUT_DIR.glob("*.png")))
+    return {
+        "deleted": deleted,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "remaining": remaining,
+    }
 
 
 @app.get("/api/outputs/{filename}")
@@ -937,9 +1007,7 @@ def delete_output_image(
     p = _safe_output_path(filename)
     if not p.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
-    p.unlink(missing_ok=True)
-    (OUT_DIR / f"{p.stem}.json").unlink(missing_ok=True)
-    (THUMB_DIR / f"{p.stem}.jpg").unlink(missing_ok=True)
+    _unlink_output_and_sidecars(p)
     return {"deleted": filename}
 
 
